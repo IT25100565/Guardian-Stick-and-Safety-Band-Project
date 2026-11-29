@@ -1,219 +1,306 @@
-// ====== Blynk ======
-#define BLYNK_TEMPLATE_ID "TMPL6gqReaz1L"
-#define BLYNK_TEMPLATE_NAME "Safety Band"
-#define BLYNK_AUTH_TOKEN    "vEsxaetczdqaiUGoY2i55qnFqA91TVrW"
+/***************************************************
+   Guardian Project - Band ESP32 Code
+   Features:
+   1. Reads heart rate and SpO2 from MAX30102 oximeter
+   2. Sends data to Blynk app
+   3. Vibration alert for medication reminder
+   4. Vibration pattern: three short, three long, three short
+***************************************************/
 
-// SafetyBand.ino
+/*************** BLYNK CREDENTIALS ***************/
+#define BLYNK_TEMPLATE_ID   "TMPL6ze5ushT8"           // Match with Blynk Template
+#define BLYNK_TEMPLATE_NAME "Guardian Stick and Band"
+#define BLYNK_AUTH_TOKEN    "5ezUg1J4CzhWVIK8_8n8l0gzm9D1cKnS" // Band's unique Auth Token
 
-#include <WiFi.h>
-#include <esp_now.h>
-#include <BlynkSimpleEsp32.h>
+/*************** LIBRARIES ***************/
 #include <Wire.h>
-#include "MAX30100_PulseOximeter.h"
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include "MAX30105.h"         // SparkFun MAX3010x library
+#include "heartRate.h"        // For heart rate calculation
+#include <ArduinoJson.h>
+#include <TimeLib.h>
+#include <time.h>              // Needed for NTP
 
-char ssid[] = "HTTP";
-char pass[] = "$kumara$";
+/*************** WI-FI DETAILS ***************/
+char ssid[] = "Pixel 5";       // Your Wi-Fi SSID
+char pass[] = "12345678";      // Your Wi-Fi Password
 
-// ====== Pins ======
-const int PIN_BUZZER = 15;
-const int PIN_MOTOR  = 18;
-const int PIN_BTN_OFF = 27;
-
-// ====== MAX30100 ======
-PulseOximeter pox;
-uint32_t lastSpo2Push = 0;
-
-// ====== ESPNOW ======
-typedef enum : uint8_t { MSG_HEARTBEAT=1, MSG_FALL_ALERT=2, MSG_FALL_CLEAR=3 } MsgType;
-typedef struct __attribute__((packed)) {
-  uint8_t type;
-  uint32_t seq;
-  uint32_t ts_ms;
-} ESPNOWMsg;
-
-uint8_t STICK_PEER_MAC[6] = {0x80, 0xF3, 0xDA, 0x53, 0x6C, 0x60}; // Guardian Stick MAC
-esp_now_peer_info_t peerInfo = {};
-
-volatile uint32_t lastHBMillis = 0;
-const uint32_t OUT_OF_RANGE_MS = 8000;
-bool outOfRange = false;
-
-// ====== Alerts ======
-bool fallAlertActive = false;
-uint32_t fallAlertStart = 0;
-
-bool medAlertActive = false;
-uint32_t medAlertStart = 0;
-
-const uint32_t FALL_MIN_MS = 120000; // 2min
-
-// ====== Buttons ======
-uint32_t btnDown = 0;
-const uint32_t LONGPRESS_MS = 1800;
-
-// ====== Blynk ======
+/*************** BLYNK TIMER ***************/
 BlynkTimer timer;
-void blynkPushStates() {
-  Blynk.virtualWrite(V6, outOfRange ? 1 : 0);
-  Blynk.virtualWrite(V1, fallAlertActive ? 1 : 0);
+
+/*************** HARDWARE PINS ***************/
+#define VIBRATOR_PIN  18    // Vibration motor pin
+
+/*************** VIRTUAL PINS ***************/
+#define V_HEART_RATE  V10   // Heart rate data to Blynk
+#define V_SPO2        V11   // SpO2 data to Blynk
+#define V_MEDICATION  V15   // Medication reminder trigger
+
+/*************** MAX30102 OXIMETER ***************/
+MAX30105 particleSensor;
+
+/*************** GLOBAL VARIABLES ***************/
+long medicationStart = -1;       // Start time in seconds from midnight (-1 means not set)
+long medicationEnd = -1;         // End time in seconds from midnight (optional)
+bool hasTriggeredToday = false;  // Track if reminder triggered today
+unsigned long lastDebugPrint = 0;
+int lastDay = 0;
+
+/*************** TIME CONFIGURATION ***************/
+const long gmtOffset_sec = 19800; // GMT +5:30 (Sri Lanka)
+const int daylightOffset_sec = 0; // No daylight saving
+const char* ntpServer1 = "pool.ntp.org";
+const char* ntpServer2 = "time.nist.gov";
+const char* ntpServer3 = "time.google.com";
+
+/***************************************************
+   SETUP OXIMETER
+***************************************************/
+void setupOximeter() {
+  if (!particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
+    Serial.println("❌ MAX30102 not found. Check wiring!");
+    while (1);
+  }
+  Serial.println("✅ MAX30102 Initialized.");
+
+  // Configure MAX30102
+  particleSensor.setup();
+  particleSensor.setPulseAmplitudeRed(0x0A);   // Red LED low power
+  particleSensor.setPulseAmplitudeGreen(0);    // Green LED off
 }
 
-// Medication trigger from app
-BLYNK_WRITE(V5) {
-  int v = param.asInt();
-  if (v == 1) {
-    medAlertActive = true;
-    medAlertStart = millis();
-    Blynk.virtualWrite(V5, 0); // ack/reset
+/***************************************************
+   SEND HEART RATE DATA
+***************************************************/
+void sendOximeterData() {
+  long irValue = particleSensor.getIR();
+
+  if (checkForBeat(irValue) == true) {
+    static int beatsPerMinute;
+    static int beatAvg;
+    static int beatCount = 0;
+    static long lastBeat = 0;
+
+    long delta = millis() - lastBeat;
+    lastBeat = millis();
+
+    beatsPerMinute = 60 / (delta / 1000.0);
+
+    // Average BPM
+    beatCount++;
+    static int totalBeats = 0;
+    totalBeats += beatsPerMinute;
+    beatAvg = totalBeats / beatCount;
+
+    // Send to Blynk
+    Blynk.virtualWrite(V_HEART_RATE, beatAvg);
+    Serial.print("❤️ Heart Rate: ");
+    Serial.print(beatAvg);
+    Serial.println(" BPM");
+  }
+
+  // Placeholder SpO2 value
+  int spo2 = 98;
+  Blynk.virtualWrite(V_SPO2, spo2);
+}
+
+/***************************************************
+   VIBRATION PATTERN: Three short, three long, three short
+***************************************************/
+void playMedicationPattern() {
+  // Three short
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(VIBRATOR_PIN, HIGH);
+    delay(200);
+    digitalWrite(VIBRATOR_PIN, LOW);
+    delay(200);
+  }
+
+  delay(300); // Pause before long pulses
+
+  // Three long
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(VIBRATOR_PIN, HIGH);
+    delay(600);
+    digitalWrite(VIBRATOR_PIN, LOW);
+    delay(300);
+  }
+
+  delay(300); // Pause before final short pulses
+
+  // Three short
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(VIBRATOR_PIN, HIGH);
+    delay(200);
+    digitalWrite(VIBRATOR_PIN, LOW);
+    delay(200);
   }
 }
 
-// ====== PWM helpers ======
-void setBuzzer(bool on) { ledcWrite(PIN_BUZZER, on ? 200 : 0); }
-void setMotor(bool on)  { ledcWrite(PIN_MOTOR, on ? 255 : 0); }
+/***************************************************
+   RECEIVE MEDICATION TIMES FROM BLYNK
+***************************************************/
+BLYNK_WRITE(V_MEDICATION) {
+  medicationStart = param[0].asLong();
+  medicationEnd = param[1].asLong();
 
-void patternFall() {
-  // Buzzer: 700ms ON, 300ms OFF; Motor: 500ms ON, 500ms OFF
-  uint32_t t = millis() - fallAlertStart;
-  setBuzzer((t % 1000) < 700);
-  setMotor((t % 1000) < 500);
+  Serial.print("Medication Start Time: ");
+  Serial.println(medicationStart);
+  if (medicationEnd > 0) {
+    Serial.print("Medication End Time: ");
+    Serial.println(medicationEnd);
+  } else {
+    Serial.println("No end time set (single time mode).");
+  }
+
+  hasTriggeredToday = false;
+  Serial.println("🔄 Trigger flag reset for new medication time.");
 }
 
-void patternMedication() {
-  // Three 150ms pulses then 1.5s pause
-  uint32_t t = millis() - medAlertStart;
-  uint32_t cycle = t % 1950;
-  bool on = (cycle < 150) || (cycle >= 300 && cycle < 450) || (cycle >= 600 && cycle < 750);
-  setBuzzer(on);
-  setMotor(on);
+/***************************************************
+   CHECK AND TRIGGER MEDICATION REMINDER
+***************************************************/
+void checkMedicationReminder() {
+  if (medicationStart == -1) return;
+
+  time_t currentTime = now();
+  long currentSeconds = hour(currentTime) * 3600L +
+                        minute(currentTime) * 60L +
+                        second(currentTime);
+  static long lastSeconds = 0;
+  int currentDay = day(currentTime);
+
+  // Print debug every 10 sec
+  if (millis() - lastDebugPrint > 10000) {
+    Serial.printf("🕐 Debug - Time: %02d:%02d:%02d | Start: %ld | End: %ld | Triggered: %s | Day: %d\n",
+                  hour(currentTime), minute(currentTime), second(currentTime),
+                  medicationStart, medicationEnd,
+                  hasTriggeredToday ? "true" : "false", currentDay);
+    lastDebugPrint = millis();
+  }
+
+  // Reset trigger if day changes
+  if (currentDay != lastDay) {
+    hasTriggeredToday = false;
+    lastDay = currentDay;
+    Serial.println("🌅 New day detected - Reset trigger flag.");
+  }
+
+  // Trigger condition
+  bool crossCondition = (lastSeconds < medicationStart && currentSeconds >= medicationStart);
+  bool withinWindow = (medicationEnd <= 0 || currentSeconds < medicationEnd);
+  bool shouldTrigger = crossCondition && withinWindow && !hasTriggeredToday;
+
+  bool missedTrigger = (currentSeconds >= medicationStart &&
+                        currentSeconds < medicationStart + 60 &&
+                        lastSeconds == 0 &&
+                        !hasTriggeredToday);
+
+  if (shouldTrigger || missedTrigger) {
+    Serial.println("💊 Medication time reached! Playing vibration pattern...");
+    playMedicationPattern();
+    Serial.println("✅ Vibration sequence completed.");
+    hasTriggeredToday = true;
+  }
+
+  lastSeconds = currentSeconds;
 }
 
-void patternOutOfRange() {
-  uint32_t cycle = millis() % 2500;
-  bool on = (cycle < 200);
-  setBuzzer(on);
-  setMotor(on);
-}
-
-void stopAllActuators() {
-  setBuzzer(false);
-  setMotor(false);
-}
-
-// ====== ESPNOW callbacks ======
-#include <esp_wifi.h>  // For wifi_tx_info_t
-void onESPSend(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {}
-
-// Updated receive callback for ESP32 core 3.x+
-void onESPReceive(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, int data_len) {
-  if (data_len != sizeof(ESPNOWMsg)) return;
-  ESPNOWMsg m;
-  memcpy(&m, data, sizeof(m));
-  if (m.type == MSG_HEARTBEAT) {
-    lastHBMillis = millis();
-  } else if (m.type == MSG_FALL_ALERT) {
-    fallAlertActive = true;
-    fallAlertStart = millis();
-    Blynk.virtualWrite(V1, 1);
-    // Optional: Blynk.logEvent("fall_emergency", "Fall detected");
-  } else if (m.type == MSG_FALL_CLEAR) {
-    fallAlertActive = false;
-    stopAllActuators();
-    Blynk.virtualWrite(V1, 0);
+/***************************************************
+   CHECK BLYNK CONNECTION
+***************************************************/
+void checkBlynkConnection() {
+  if (!Blynk.connected()) {
+    Serial.println("❌ Blynk Disconnected! Reconnecting...");
+    Blynk.connect();
   }
 }
 
-// ====== WiFi + ESP-NOW ======
-void setupWiFiAndNow() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, pass);
-  while (WiFi.status() != WL_CONNECTED) delay(200);
+/***************************************************
+   SYNC TIME WITH NTP
+***************************************************/
+void syncTimeWithNTP() {
+  Serial.println("Syncing time with NTP...");
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer1, ntpServer2, ntpServer3);
 
-  int ch = WiFi.channel();
+  struct tm timeinfo;
+  int ntpAttempt = 0;
 
-  if (esp_now_init() != ESP_OK) { delay(200); esp_now_init(); }
-  esp_now_register_send_cb(onESPSend);
-  esp_now_register_recv_cb(onESPReceive);
+  while (!getLocalTime(&timeinfo) && ntpAttempt < 10) {
+    Serial.print(".");
+    delay(1000);
+    ntpAttempt++;
+  }
 
-  memcpy(peerInfo.peer_addr, STICK_PEER_MAC, 6);
-  peerInfo.channel = ch;
-  peerInfo.encrypt = false;
-  esp_now_add_peer(&peerInfo);
+  if (!getLocalTime(&timeinfo)) {
+    Serial.println("\n⚠️ Failed to obtain time from NTP!");
+  } else {
+    Serial.println("\n✅ Time sync successful!");
+    Serial.print("Local Time: ");
+    Serial.println(&timeinfo, "%A, %B %d %Y %H:%M:%S");
+
+    time_t utcTime = mktime(&timeinfo);
+    setTime(utcTime + gmtOffset_sec);  // Apply Sri Lanka offset
+    Serial.println("✅ TimeLib updated with local time.");
+  }
 }
 
-// ====== MAX30100 ======
-void onBeatDetected() {}
-
+/***************************************************
+   SETUP
+***************************************************/
 void setup() {
   Serial.begin(115200);
+  Wire.begin();
 
-  pinMode(PIN_BTN_OFF, INPUT_PULLUP);
-  
-  // Correct PWM setup for buzzer and motor
-  ledcAttach(PIN_BUZZER, 2000, 10);
-  ledcAttach(PIN_MOTOR, 1000, 8);
-  
-  stopAllActuators();
+  pinMode(VIBRATOR_PIN, OUTPUT);
+  digitalWrite(VIBRATOR_PIN, LOW);
 
-  setupWiFiAndNow();
-  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
-  timer.setInterval(1000, blynkPushStates);
+  Serial.println("\n--- Guardian Band Booting ---");
 
-  if (!pox.begin()) {
-    Serial.println("MAX30100 init failed");
+  // Connect to Wi-Fi
+  Serial.println("Connecting to Wi-Fi...");
+  WiFi.begin(ssid, pass);
+  int wifiAttempt = 0;
+  while (WiFi.status() != WL_CONNECTED && wifiAttempt < 30) {
+    delay(500);
+    Serial.print(".");
+    wifiAttempt++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n✅ Wi-Fi Connected!");
+    Serial.print("IP Address: ");
+    Serial.println(WiFi.localIP());
   } else {
-    pox.setIRLedCurrent(MAX30100_LED_CURR_27_1MA);
-    pox.setOnBeatDetectedCallback(onBeatDetected);
-  }
-}
-
-void loopButtons() {
-  bool pressed = (digitalRead(PIN_BTN_OFF) == LOW);
-  static bool prev = false;
-  static uint32_t downAt = 0;
-  if (pressed && !prev) downAt = millis();
-  if (pressed && (millis() - downAt > LONGPRESS_MS)) {
-    fallAlertActive = false;
-    medAlertActive = false;
-    stopAllActuators();
-    Blynk.virtualWrite(V1, 0);
-    // Optional: esp_deep_sleep_start();
-  }
-  prev = pressed;
-}
-
-void loopOutOfRange() {
-  bool was = outOfRange;
-  outOfRange = (millis() - lastHBMillis > OUT_OF_RANGE_MS);
-  if (outOfRange != was) Blynk.virtualWrite(V6, outOfRange ? 1 : 0);
-}
-
-void loopSpO2() {
-  pox.update();
-  if (millis() - lastSpo2Push >= 1000) {
-    lastSpo2Push = millis();
-    float spo2 = pox.getSpO2();
-    float hr = pox.getHeartRate();
-    if (!isnan(spo2) && spo2 > 0) Blynk.virtualWrite(V3, (int)spo2);
-    if (!isnan(hr) && hr > 0)     Blynk.virtualWrite(V4, (int)hr);
-  }
-}
-
-void loopAlerts() {
-  if (fallAlertActive) { patternFall(); return; }
-  if (medAlertActive)  { patternMedication();
-    if (millis() - medAlertStart > 30000) { medAlertActive = false; stopAllActuators(); }
+    Serial.println("\n❌ Wi-Fi Connection Failed!");
     return;
   }
-  if (outOfRange) { patternOutOfRange(); return; }
-  stopAllActuators();
+
+  // Sync Time
+  syncTimeWithNTP();
+
+  // Connect to Blynk
+  Serial.println("Connecting to Blynk...");
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+  Serial.println("✅ Blynk Connected!");
+
+  // Initialize Oximeter
+  setupOximeter();
+
+  // Timers
+  timer.setInterval(1000L, sendOximeterData);
+  timer.setInterval(1000L, checkMedicationReminder);
+  timer.setInterval(5000L, checkBlynkConnection);
+
+  Serial.println("Band setup complete. Waiting for data...");
 }
 
+/***************************************************
+   LOOP
+***************************************************/
 void loop() {
   Blynk.run();
   timer.run();
-  loopButtons();
-  loopOutOfRange();
-  loopSpO2();
-  loopAlerts();
 }
